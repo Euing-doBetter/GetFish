@@ -16,7 +16,7 @@ from engine.detector import PhishingDetector
 app = FastAPI(
     title="GetFish Phishing Detection API",
     description="온라인 결제 피싱, 사칭 도메인(Typosquatting), 및 이상 행동을 탐지하는 실시간 백엔드 API",
-    version="1.0.3"
+    version="1.1.3"
 )
 
 # Enable CORS for Chrome Extension requests (<all_urls>)
@@ -71,8 +71,8 @@ def get_stats():
     return {
         "status": "active",
         "engine_status": "ONLINE",
-        "version": "1.0.3",
-        "engine_version": "v1.0.3-hybrid",
+        "version": "1.1.3",
+        "engine_version": "v1.1.3-hybrid",
         "whitelist_count": len(detector.whitelist),
         "blacklist_count": len(detector.blacklist),
         "target_brands_count": len(detector.brands),
@@ -147,11 +147,12 @@ def get_reports():
         try:
             with open(reports_file, "r", encoding="utf-8") as f:
                 reports = json.load(f)
-                # Auto-check status against current live blacklist DB
-                current_blacklist = detector._load_json("blacklist.json", "blacklist") if hasattr(detector, "_load_json") else detector.blacklist
+                # Auto-check status against current live blacklist DB using strict domain matching
+                current_blacklist = detector._clean_domain_list(detector._load_json("blacklist.json", "blacklist"))
                 for report in reports:
-                    domain = report.get("domain", "").strip().lower()
-                    if domain and any(b.lower() in domain or domain in b.lower() for b in current_blacklist):
+                    from engine.detector import extract_hostname, is_domain_match
+                    domain = extract_hostname(report.get("domain", ""), report.get("url", ""))
+                    if domain and any(is_domain_match(domain, b) for b in current_blacklist):
                         report["status"] = "blocked"
                 return reports
         except Exception:

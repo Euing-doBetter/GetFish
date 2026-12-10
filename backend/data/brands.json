@@ -10,7 +10,7 @@
     {
       "id": "toss_payments",
       "name": "토스페이먼츠 (Toss Payments)",
-      "official_domains": ["toss.im", "tosspayments.com", "toss.im/pay"],
+      "official_domains": ["toss.im", "tosspayments.com", "pay.toss.im"],
       "keywords": ["토스페이", "토스페이먼츠", "toss pay", "tosspayments", "toss 결제"],
       "redirect_url": "https://toss.im"
     },
