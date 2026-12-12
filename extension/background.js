@@ -1,10 +1,11 @@
 /**
  * GetFish Background Service Worker
- * Manages local Whitelist/Blacklist cache with strict domain-boundary matching,
- * communicates with Python FastAPI backend, and logs statistics.
+ * Manages local Whitelist/Blacklist + User Trusted Exceptions with strict domain-boundary matching,
+ * communicates with Python FastAPI backend (3-tier SAFE / WARNING / DANGER), and logs statistics.
  */
 
 let whitelist = [];
+let userWhitelist = [];
 let blacklist = [];
 let blockedCount = 0;
 let currentStatus = { state: 'SAFE', label: '🟢 안전한 사이트', domain: '' };
@@ -39,7 +40,7 @@ function isDomainMatch(domain, target) {
   return clean === tClean || clean.endsWith('.' + tClean);
 }
 
-// Load Whitelist and Blacklist on startup
+// Load Whitelist, Blacklist, and User Trusted Exceptions on startup
 async function loadLocalLists() {
   try {
     const wlResponse = await fetch(chrome.runtime.getURL('data/whitelist.json'));
@@ -50,13 +51,18 @@ async function loadLocalLists() {
     const blData = await blResponse.json();
     blacklist = (blData.blacklist || []).map(normalizeHostname).filter(Boolean);
 
-    // Load stats from storage
-    const stored = await chrome.storage.local.get(['blockedCount']);
+    // Load stats and user-trusted exceptions from storage
+    const stored = await chrome.storage.local.get(['blockedCount', 'userWhitelist']);
     if (stored.blockedCount) {
       blockedCount = stored.blockedCount;
     }
+    if (Array.isArray(stored.userWhitelist)) {
+      userWhitelist = stored.userWhitelist.map(normalizeHostname).filter(Boolean);
+    }
 
-    console.log(`[GetFish Background] Loaded ${whitelist.length} whitelist domains, ${blacklist.length} blacklist domains.`);
+    console.log(
+      `[GetFish Background] Loaded ${whitelist.length} official whitelist, ${userWhitelist.length} user trusted, ${blacklist.length} blacklist domains.`
+    );
   } catch (error) {
     console.error('[GetFish Background] Error loading lists:', error);
   }
@@ -65,12 +71,12 @@ async function loadLocalLists() {
 const listsReady = loadLocalLists();
 
 /**
- * Check if domain strictly matches any whitelisted official domain or its subdomains
+ * Check if domain strictly matches any official whitelisted domain or user-trusted domain
  */
 function isWhitelistedDomain(domain) {
   const clean = normalizeHostname(domain);
   if (!clean) return false;
-  return whitelist.some((w) => isDomainMatch(clean, w));
+  return whitelist.some((w) => isDomainMatch(clean, w)) || userWhitelist.some((u) => isDomainMatch(clean, u));
 }
 
 /**
@@ -97,11 +103,31 @@ function recordPhishingBlock(domain) {
  * Message Handler
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'ADD_USER_WHITELIST') {
+    listsReady.then(async () => {
+      const domain = normalizeHostname(
+        message.domain || (sender.tab && sender.tab.url ? new URL(sender.tab.url).hostname : '')
+      );
+      if (!domain) {
+        sendResponse({ success: false });
+        return;
+      }
+      if (!userWhitelist.includes(domain)) {
+        userWhitelist.push(domain);
+        await chrome.storage.local.set({ userWhitelist });
+      }
+      currentStatus = { state: 'SAFE', label: '🟢 사용자 신뢰 사이트', domain };
+      chrome.action.setBadgeText({ text: '' });
+      console.log(`[GetFish Background] Added ${domain} to user trusted whitelist.`);
+      sendResponse({ success: true, domain });
+    });
+    return true;
+  }
+
   if (message.type === 'VERIFY_KILL_SWITCH') {
     listsReady.then(() => {
       const rawDomain = message.domain || (sender.tab && sender.tab.url ? new URL(sender.tab.url).hostname : '');
       const domain = normalizeHostname(rawDomain);
-      // If domain strictly matches whitelist (e.g. pay.naver.com, letskorail.com, gov.kr), DO NOT trigger Kill-Switch
       if (isWhitelistedDomain(domain)) {
         console.log(`[GetFish Background] Kill-switch keyword "${message.keyword}" found on whitelisted domain (${domain}). Safe pass!`);
         sendResponse({ shouldBlock: false });
@@ -130,18 +156,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       let label = '🟢 안전한 사이트';
       let title = '안전한 일반 웹사이트';
 
-      if (domain && isBlacklistedDomain(domain)) {
+      if (domain && isWhitelistedDomain(domain)) {
+        state = 'SAFE';
+        label = userWhitelist.some((u) => isDomainMatch(domain, u))
+          ? '🟢 사용자 신뢰 사이트'
+          : '🟢 안전한 공식 사이트';
+        title = label.replace('🟢 ', '');
+      } else if (domain && isBlacklistedDomain(domain)) {
         state = 'DANGER';
         label = '🔴 피싱 사이트 차단됨';
         title = '피싱 위험 차단됨';
-      } else if (domain && isWhitelistedDomain(domain)) {
-        state = 'SAFE';
-        label = '🟢 안전한 공식 사이트';
-        title = '안전한 공식 사이트';
       } else if (currentStatus.domain === domain) {
         state = currentStatus.state;
         label = currentStatus.label;
-        title = currentStatus.state === 'DANGER' ? '피싱 위험 차단됨' : '안전한 일반 웹사이트';
+        if (currentStatus.state === 'DANGER') title = '피싱 위험 차단됨';
+        else if (currentStatus.state === 'WARNING') title = '피싱 주의 필요';
+        else title = '안전한 일반 웹사이트';
       }
 
       sendResponse({
@@ -160,9 +190,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       await listsReady;
 
-      // Step 1: Check Local Whitelist (Strict boundary, ultra-fast pass)
+      // Step 1: Check Local Whitelist + User Trusted List (Strict boundary, ultra-fast pass)
       if (isWhitelistedDomain(domain)) {
-        console.log(`[GetFish] ${domain} matches local Whitelist. Safe!`);
+        console.log(`[GetFish] ${domain} matches local/user Whitelist. Safe!`);
         chrome.action.setBadgeText({ text: '' });
         sendResponse({ status: 'SAFE' });
         return;
@@ -189,9 +219,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
-      // Step 3 & 4: Call Python FastAPI Backend for Homograph, Typosquatting & Weighted Anomaly Analysis
-      // Note: External Threat Intel APIs (e.g., Google Safe Browsing) should be proxied server-side
-      // so API keys are never embedded in client extension source code.
+      // Step 3 & 4: Call Python FastAPI Backend for Corroborated Homograph, Typosquatting & 3-Tier Risk Analysis
       currentStatus = { state: 'WARNING', label: '🟡 백엔드 실시간 검증 중', domain };
       chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
       chrome.action.setBadgeText({ text: '🟡' });
@@ -204,12 +232,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
         const apiResult = await res.json();
 
-        if (apiResult.is_phishing) {
+        if (apiResult.is_phishing || apiResult.risk_level === 'DANGER') {
           recordPhishingBlock(domain);
           sendResponse({
             status: 'PHISHING',
             title: apiResult.badge_text || '유사 사칭 도메인 감지',
             reason: apiResult.reason || '백엔드 엔진 분석 결과 공식 브랜드를 사칭하는 피싱 사이트로 판별되었습니다.',
+            redirectUrl: apiResult.redirect_url || 'https://pay.naver.com'
+          });
+        } else if (apiResult.risk_level === 'WARNING') {
+          currentStatus = { state: 'WARNING', label: '🟡 피싱 주의 필요', domain };
+          chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
+          chrome.action.setBadgeText({ text: '🟡' });
+          sendResponse({
+            status: 'WARNING',
+            title: apiResult.badge_text || '🟡 피싱 주의 필요',
+            reason: apiResult.reason || '의심 신호가 일부 감지되었습니다. 결제나 로그인 전 주소를 다시 확인하세요.',
             redirectUrl: apiResult.redirect_url || 'https://pay.naver.com'
           });
         } else {
@@ -225,6 +263,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     })();
 
-    return true; // Keep message channel open for async fetch
+    return true;
   }
 });

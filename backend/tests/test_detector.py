@@ -160,6 +160,14 @@ class TestGetFishSecurityEngine(unittest.TestCase):
             {"domain": "purchase.com", "title": "Online Store", "contentSnippet": "Buy books online"},
             {"domain": "pineapple.com", "title": "Tropical Fruits", "contentSnippet": "Fresh fruit guide"},
             {"domain": "boss.com", "title": "Audio Equipment", "contentSnippet": "Guitar pedals"},
+            {"domain": "apply.com", "title": "Job Application Portal", "contentSnippet": "Apply for open positions"},
+            {"domain": "never.com", "title": "Never Give Up Blog", "contentSnippet": "Daily essays and thoughts"},
+            {"domain": "saver.com", "title": "Budgeting Tips", "contentSnippet": "Personal finance articles"},
+            {"domain": "phase.com", "title": "Phase Design Studio", "contentSnippet": "UI motion design tool"},
+            {"domain": "stride.com", "title": "Stride Running Club", "contentSnippet": "Marathon training plans"},
+            {"domain": "green-apple.com", "title": "Organic Orchard", "contentSnippet": "Fresh farm apples"},
+            {"domain": "coin-toss.io", "title": "Random Coin Flip", "contentSnippet": "Heads or tails simulator"},
+            {"domain": "amazon-rainforest.org", "title": "Rainforest Conservation", "contentSnippet": "Wildlife protection"},
             {
                 "domain": "my-cooking-blog.com",
                 "title": "오늘의 요리 일기",
@@ -177,6 +185,55 @@ class TestGetFishSecurityEngine(unittest.TestCase):
                     "inputTypes": [],
                 })
                 self.assertFalse(res["is_phishing"], f"False positive on {case['domain']}: {res}")
+                self.assertEqual(res["risk_level"], "SAFE", f"Unexpected warning on {case['domain']}: {res}")
+
+    def test_legitimate_korean_and_global_malls_with_payment_options_pass(self):
+        kr_mall = self.detector.analyze({
+            "url": "https://mybrand-shop.co.kr/order/checkout",
+            "domain": "mybrand-shop.co.kr",
+            "title": "주문/결제 - 마이브랜드샵",
+            "contentSnippet": "네이버페이 구매, 카카오페이, 토스페이먼츠 안전결제 지원. 배송지 연락처를 입력하세요.",
+            "formActions": ["/order/submit"],
+            "inputTypes": ["text", "tel", "email"],
+        })
+        self.assertFalse(kr_mall["is_phishing"])
+        self.assertEqual(kr_mall["risk_level"], "SAFE")
+
+        global_mall = self.detector.analyze({
+            "url": "https://my-boutique-store.com/checkout",
+            "domain": "my-boutique-store.com",
+            "title": "Checkout - My Boutique",
+            "contentSnippet": "Express checkout with PayPal, Apple Pay, or Stripe.",
+            "formActions": ["https://my-boutique-store.com/api/checkout"],
+            "inputTypes": ["text", "email", "tel"],
+        })
+        self.assertFalse(global_mall["is_phishing"])
+        self.assertEqual(global_mall["risk_level"], "SAFE")
+
+    def test_corroborated_typo_escalates_to_warning_or_danger(self):
+        # Moderate suspicion: 1-char typo + generic login title (no brand claim) -> WARNING (non-blocking banner)
+        warn_res = self.detector.analyze({
+            "url": "https://apply.com/login",
+            "domain": "apply.com",
+            "title": "Account Login",
+            "contentSnippet": "Sign in to your account",
+            "formActions": [],
+            "inputTypes": ["text"],
+        })
+        self.assertFalse(warn_res["is_phishing"])
+        self.assertEqual(warn_res["risk_level"], "WARNING")
+
+        # Corroborated phishing: 1-char typo + explicit Apple Pay impersonation title + sensitive inputs -> DANGER
+        danger_res = self.detector.analyze({
+            "url": "https://apply.com/verify",
+            "domain": "apply.com",
+            "title": "Apple Pay Security Verification",
+            "contentSnippet": "Verify your Apple Pay card billing",
+            "formActions": [],
+            "inputTypes": ["password", "card"],
+        })
+        self.assertTrue(danger_res["is_phishing"])
+        self.assertEqual(danger_res["risk_level"], "DANGER")
 
     def test_domain_part_extraction_multipart_suffix(self):
         sub, sld, suffix, reg = extract_domain_parts("pay.secure.example.co.kr")

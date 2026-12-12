@@ -1,15 +1,22 @@
 """
-GetFish 4-Step Hybrid Phishing Detection Engine (Hardened v2)
+GetFish 4-Step Hybrid Phishing Detection Engine (Precision-Tuned v2.1)
 1. Strict Whitelist Check (Exact / Subdomain Boundary)
 2. Strict Blacklist Check (Exact / Subdomain Boundary)
 3. Normalized Domain & Typosquatting Analysis:
-   - eTLD+1 / SLD Extraction (tldextract offline PSL + built-in fallback)
-   - Punycode (IDNA) Decoding & Homograph / Leet Confusable Skeleton Normalization
-   - Tokenized Brand Impersonation & Damerau-Levenshtein Typosquatting
-4. Weighted Multi-Signal Risk Scoring:
-   - Brand Impersonation in Title / Body
-   - Form Action Exfiltration (Strict URL Host Parsing, Telegram/Discord Webhooks, IP Targets)
-   - Structural Domain Heuristics (High-Abuse TLDs, IDN, Raw IP, Excessive Subdomains/Hyphens, Plain HTTP)
+   - High-Confidence Immediate Block:
+     * Punycode / Cyrillic / Greek Homograph spoofing (e.g., nаver.com)
+     * Leet digit/symbol spoofing (e.g., paypa1.com, c0upang.com, str1pe.com)
+     * Subdomain spoofing embedding an official domain (e.g., naver.com.evil.xyz)
+     * Brand + Phishing Affix combo-squatting (e.g., toss-pay-auth.kr, appleverify.com)
+     * Adjacent character transposition typosquatting (e.g., naevr.com, amzaon.com)
+     * Distinctive non-English brand squatting (e.g., naver.xyz, evilnaver.com)
+   - Corroboration-Required Signals (passed to Step 4 to eliminate dictionary-word false positives):
+     * Single-character substitution typos on normal TLDs (e.g., apply.com, never.com, stride.com, phase.com)
+     * Generic English brand words without phishing affixes (e.g., green-apple.com, coin-toss.io)
+4. Weighted Multi-Signal Risk Scoring (3-Tier: SAFE < 50 / WARNING 50-74 / DANGER >= 75):
+   - Distinguishes site-identity impersonation (title) from legitimate payment-method mentions (body)
+   - Strict URL host parsing for form exfiltration (Telegram/Discord webhooks, IP targets, 3rd-party hosts)
+   - Structural heuristics (High-Abuse TLDs, IDN, Raw IP, Excessive Subdomains/Hyphens, Plain HTTP)
 """
 
 import html
@@ -22,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from rapidfuzz import fuzz
-from rapidfuzz.distance import DamerauLevenshtein
+from rapidfuzz.distance import DamerauLevenshtein, Levenshtein
 
 try:
     import tldextract
@@ -124,23 +131,33 @@ _SKELETON_CHAR_MAP = str.maketrans({
     "8": "b",
 })
 
+_LEET_CHARS = frozenset("0134578@$|")
+
 _PAYMENT_TITLE_KEYWORDS = (
     "결제", "pay", "payment", "order", "checkout", "billing",
     "login", "signin", "sign in", "verify", "verification", "security",
     "인증", "로그인", "본인확인", "비밀번호", "카드",
 )
 
+# Note: 'tel' intentionally excluded because legitimate e-commerce checkouts routinely ask for shipping phone numbers
 _SENSITIVE_INPUT_MARKERS = (
-    "password", "passwd", "pwd", "card", "cvc", "cvv", "pin", "ssn", "rrn", "account", "tel",
+    "password", "passwd", "pwd", "card", "cvc", "cvv", "pin", "ssn", "rrn", "account",
 )
 
-# Distinctive brand tokens (>=5 chars) safe for concatenated substring checks, plus phishing combo affixes
+# Brand SLDs that are also common English dictionary words -> require phishing affix or content corroboration
+_GENERIC_ENGLISH_BRAND_SLDS = frozenset({
+    "apple", "chase", "stripe", "toss", "amazon", "ebay",
+})
+
+# Distinctive non-English brand tokens (>=5 chars) safe for high-confidence domain matching
 _DISTINCTIVE_SHORT_BRANDS = frozenset({"naver", "kakao", "payco"})
+
 _COMBO_SQUAT_AFFIXES_RAW = (
     "pay", "login", "signin", "auth", "verify", "verification", "secure", "security",
     "safe", "cert", "order", "billing", "account", "update", "confirm", "support",
     "help", "service", "official", "event", "gift", "check", "alert", "notice",
     "fake", "evil", "bank", "card", "wallet", "checkout", "shop", "mall", "store",
+    "sale", "delivery", "notice", "protect", "locked",
 )
 _COMBO_SQUAT_AFFIXES = tuple(
     affix.translate(_SKELETON_CHAR_MAP) for affix in _COMBO_SQUAT_AFFIXES_RAW
@@ -156,7 +173,6 @@ def extract_hostname(raw_domain: str = "", raw_url: str = "") -> str:
     if not candidate:
         return ""
 
-    # If candidate contains a scheme or path/query, parse as URL
     if "://" in candidate or "/" in candidate or "?" in candidate:
         to_parse = candidate if "://" in candidate else f"http://{candidate}"
         try:
@@ -165,7 +181,6 @@ def extract_hostname(raw_domain: str = "", raw_url: str = "") -> str:
         except ValueError:
             candidate = ""
     else:
-        # Strip optional userinfo and port (e.g., user@host:8080)
         if "@" in candidate:
             candidate = candidate.rsplit("@", 1)[-1]
         if ":" in candidate and not candidate.startswith("["):
@@ -331,7 +346,6 @@ class PhishingDetector:
                 if sld and sld not in official_slds:
                     official_slds.append(sld)
 
-            # Collect ASCII domain-level keywords (from keywords + official SLDs)
             ascii_tokens: List[str] = []
             for kw in brand.get("keywords", []):
                 kw_clean = kw.strip().lower()
@@ -370,14 +384,22 @@ class PhishingDetector:
     def _is_official_for_brand(self, hostname: str, brand: Dict[str, Any]) -> bool:
         return any(is_domain_match(hostname, od) for od in brand["official_domains"])
 
-    def _check_typosquatting_and_brand_domain(
+    def _analyze_domain_impersonation(
         self,
         ascii_host: str,
         decoded_host: str,
         is_idn: bool,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Tuple[Optional[Dict[str, Any]], int, List[str], Optional[Dict[str, Any]]]:
+        """
+        Step 3: Analyze domain-level spoofing.
+        Returns: (immediate_block_response, soft_score, soft_signals, matched_brand)
+        - High-confidence spoofs (Homograph, Leet, Subdomain-official-domain embed, Combo-squatting, Transposition)
+          return an immediate DANGER response.
+        - Ambiguous signals (1-char substitution that could be a real English word, or generic English brand
+          word without phishing affixes) return soft_score + soft_signals for Step 4 content corroboration.
+        """
         if not decoded_host or is_ip_address(decoded_host):
-            return None
+            return None, 0, [], None
 
         safe_display = html.escape(ascii_host)
         subdomain, sld, suffix, registrable = extract_domain_parts(decoded_host)
@@ -385,10 +407,17 @@ class PhishingDetector:
         sld_skeleton = to_confusable_skeleton(sld)
         reg_skeleton = to_confusable_skeleton(registrable)
 
-        # Tokenize full domain (including subdomain) to catch e.g. naver.com.evil.xyz or toss-pay-auth.kr
         raw_tokens = tokenize_domain(decoded_host)
         homoglyph_tokens = [normalize_homoglyphs(t) for t in raw_tokens]
         skeleton_tokens = [to_confusable_skeleton(t) for t in raw_tokens]
+        has_any_phishing_affix = any(
+            any(affix == st or (len(st) > len(affix) and affix in st) for affix in _COMBO_SQUAT_AFFIXES)
+            for st in skeleton_tokens
+        )
+
+        best_soft_score = 0
+        best_soft_signals: List[str] = []
+        best_soft_brand: Optional[Dict[str, Any]] = None
 
         for brand in self.brands:
             if self._is_official_for_brand(ascii_host, brand) or self._is_official_for_brand(decoded_host, brand):
@@ -398,123 +427,193 @@ class PhishingDetector:
             redirect_url = brand["redirect_url"]
 
             # 3-A. Exact Homograph / Leet / Wrong-TLD Brand SLD Impersonation
-            # Catches: paypa1.com, c0upang.com, xn--nver-... (Cyrillic nаver.com), naver.xyz
             for official_reg, official_sld in zip(brand["official_registrables"], brand["official_slds"]):
                 if len(official_sld) < 4:
                     continue
                 official_sld_skel = to_confusable_skeleton(official_sld)
                 if sld_skeleton == official_sld_skel and registrable != official_reg:
-                    if is_idn or sld != official_sld:
-                        reason = (
-                            f"도메인(<strong>{safe_display}</strong>)이 시각적 유사 문자(Homograph/치환 문자)를 이용해 "
-                            f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)을 정교하게 위장하고 있습니다.<br/>"
-                            f"<strong>{html.escape(brand_name)}</strong> 사칭 피싱 사이트로 판별되었습니다."
-                        )
-                        badge = "🚨 시각적 위장(Homograph) 도메인"
-                        score = 95
-                    else:
-                        reason = (
-                            f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)과 동일한 브랜드명을 다른 최상위 도메인(.{html.escape(suffix)})에 "
-                            f"등록한 사칭 도메인(<strong>{safe_display}</strong>)입니다.<br/>"
-                            f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닙니다."
-                        )
-                        badge = "🚨 유사 TLD 사칭 도메인"
-                        score = 90
-                    return {
-                        "is_phishing": True,
-                        "score": score,
-                        "reason": reason,
-                        "badge_text": badge,
-                        "redirect_url": redirect_url,
-                    }
+                    is_leet_or_homoglyph = (
+                        is_idn
+                        or sld_homoglyph != sld
+                        or any(ch in _LEET_CHARS for ch in sld)
+                        or "rn" in sld
+                        or "vv" in sld
+                    )
+                    if is_leet_or_homoglyph:
+                        return {
+                            "is_phishing": True,
+                            "risk_level": "DANGER",
+                            "score": 95,
+                            "reason": (
+                                f"도메인(<strong>{safe_display}</strong>)이 시각적 유사 문자(Homograph/치환 문자)를 이용해 "
+                                f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)을 정교하게 위장하고 있습니다.<br/>"
+                                f"<strong>{html.escape(brand_name)}</strong> 사칭 피싱 사이트로 판별되었습니다."
+                            ),
+                            "badge_text": "🚨 시각적 위장(Homograph) 도메인",
+                            "redirect_url": redirect_url,
+                        }, 0, [], brand
 
-            # 3-B. Brand Keyword Abuse in Domain / Subdomain Tokens
-            # Catches: naver.com.evil.xyz, toss-pay-auth.kr, c0upang-sale.kr, paypa1-update-account.net
-            # Avoids false positives like 'purchase.com' (chase) or 'pineapple.com' (apple) via token boundaries
+                    # Wrong-TLD check: distinctive brands (naver.xyz, coupang.top) block immediately;
+                    # generic English words (apple.org, stripe.io) require corroboration unless on high-abuse TLD
+                    if official_sld not in _GENERIC_ENGLISH_BRAND_SLDS or suffix in _HIGH_ABUSE_TLDS:
+                        return {
+                            "is_phishing": True,
+                            "risk_level": "DANGER",
+                            "score": 90,
+                            "reason": (
+                                f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)과 동일한 브랜드명을 다른 최상위 도메인(.{html.escape(suffix)})에 "
+                                f"등록한 사칭 도메인(<strong>{safe_display}</strong>)입니다.<br/>"
+                                f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닙니다."
+                            ),
+                            "badge_text": "🚨 유사 TLD 사칭 도메인",
+                            "redirect_url": redirect_url,
+                        }, 0, [], brand
+
+                    if 35 > best_soft_score:
+                        best_soft_score = 35
+                        best_soft_signals = [
+                            f"도메인(<strong>{safe_display}</strong>)이 '{html.escape(brand_name)}' 공식 명칭과 동일하나 다른 TLD를 사용함"
+                        ]
+                        best_soft_brand = brand
+
+            # 3-B. Brand Keyword Abuse & Subdomain Spoofing (e.g. naver.com.evil.xyz, toss-pay-auth.kr)
+            # First check explicit official-domain embedding inside subdomain (e.g. naver.com.evil.xyz)
+            if subdomain:
+                for official_reg in brand["official_registrables"]:
+                    if official_reg in subdomain or to_confusable_skeleton(official_reg) in to_confusable_skeleton(subdomain):
+                        return {
+                            "is_phishing": True,
+                            "risk_level": "DANGER",
+                            "score": 95,
+                            "reason": (
+                                f"서브도메인 영역에 공식 도메인(<strong>{html.escape(official_reg)}</strong>)을 삽입해 "
+                                f"사용자를 속이는 위장 주소(<strong>{safe_display}</strong>)입니다."
+                            ),
+                            "badge_text": "🚨 서브도메인 사칭 피싱",
+                            "redirect_url": redirect_url,
+                        }, 0, [], brand
+
             for token_kw in brand["ascii_tokens"]:
                 kw_skel = to_confusable_skeleton(token_kw)
-                matched = False
+                is_generic_word = token_kw in _GENERIC_ENGLISH_BRAND_SLDS
 
-                # Exact token match across hyphen/dot boundaries (e.g., 'toss-pay-auth.kr', 'naver.com.evil.xyz')
+                # Case 1: Exact token match across hyphen/dot boundaries
                 if token_kw in homoglyph_tokens or kw_skel in skeleton_tokens:
-                    matched = True
-                # Distinctive brand names (>= 6 chars or unique non-English brands) in concatenated forms (e.g., 'evilnaver', 'kakaopaycert')
+                    # Generic English words (e.g. 'green-apple.com', 'coin-toss.io') only immediate-block
+                    # when combined with a phishing affix (e.g. 'apple-pay-update.com', 'toss-pay-auth.kr') or high-abuse TLD
+                    if not is_generic_word or has_any_phishing_affix or suffix in _HIGH_ABUSE_TLDS:
+                        return {
+                            "is_phishing": True,
+                            "risk_level": "DANGER",
+                            "score": 90,
+                            "reason": (
+                                f"도메인 주소(<strong>{safe_display}</strong>)에 공식 브랜드명(<strong>{html.escape(token_kw)}</strong>)을 "
+                                f"무단 포함하여 사칭하고 있습니다.<br/>"
+                                f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닌 피싱/스미싱 사이트입니다."
+                            ),
+                            "badge_text": "🚨 브랜드 도메인 사칭",
+                            "redirect_url": redirect_url,
+                        }, 0, [], brand
+
+                    # Generic word without phishing affix -> soft signal requiring content corroboration
+                    if 30 > best_soft_score:
+                        best_soft_score = 30
+                        best_soft_signals = [
+                            f"도메인에 '{html.escape(brand_name)}'와 관련된 일반 영단어({html.escape(token_kw)})가 포함됨"
+                        ]
+                        best_soft_brand = brand
+
+                # Case 2: Concatenated brand name (distinctive brands >= 6 chars or unique non-English brands)
                 elif len(token_kw) >= 6 or token_kw in _DISTINCTIVE_SHORT_BRANDS:
                     if any(token_kw in t or kw_skel in st for t, st in zip(homoglyph_tokens, skeleton_tokens)):
-                        matched = True
-                # Combo-squatting for shorter English brand words (e.g., 'chaselogin', 'appleverify', 'tosscert')
-                # Avoids false positives on 'purchase' or 'pineapple' by requiring a phishing affix alongside the brand
+                        return {
+                            "is_phishing": True,
+                            "risk_level": "DANGER",
+                            "score": 90,
+                            "reason": (
+                                f"도메인 주소(<strong>{safe_display}</strong>)에 공식 브랜드명(<strong>{html.escape(token_kw)}</strong>)을 "
+                                f"무단 포함하여 사칭하고 있습니다.<br/>"
+                                f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닌 피싱/스미싱 사이트입니다."
+                            ),
+                            "badge_text": "🚨 브랜드 도메인 사칭",
+                            "redirect_url": redirect_url,
+                        }, 0, [], brand
+
+                # Case 3: Combo-squatting for shorter English brand words (e.g. chaselogin, appleverify, tosscert)
                 else:
                     for t, st in zip(homoglyph_tokens, skeleton_tokens):
                         if token_kw in t or kw_skel in st:
                             remainder = st.replace(kw_skel, "", 1)
                             if any(affix in remainder for affix in _COMBO_SQUAT_AFFIXES):
-                                matched = True
-                                break
+                                return {
+                                    "is_phishing": True,
+                                    "risk_level": "DANGER",
+                                    "score": 90,
+                                    "reason": (
+                                        f"도메인 주소(<strong>{safe_display}</strong>)가 공식 브랜드명(<strong>{html.escape(token_kw)}</strong>)과 "
+                                        f"인증/결제 키워드를 결합해 사칭하고 있습니다.<br/>"
+                                        f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닙니다."
+                                    ),
+                                    "badge_text": "🚨 브랜드 도메인 사칭",
+                                    "redirect_url": redirect_url,
+                                }, 0, [], brand
 
-                if matched:
-                    return {
-                        "is_phishing": True,
-                        "score": 90,
-                        "reason": (
-                            f"도메인 주소(<strong>{safe_display}</strong>)에 공식 브랜드명(<strong>{html.escape(token_kw)}</strong>)을 "
-                            f"무단 포함하여 사칭하고 있습니다.<br/>"
-                            f"<strong>{html.escape(brand_name)}</strong> 공식 서비스가 아닌 피싱/스미싱 사이트입니다."
-                        ),
-                        "badge_text": "🚨 브랜드 도메인 사칭",
-                        "redirect_url": redirect_url,
-                    }
-
-            # 3-C. Damerau-Levenshtein Typosquatting on SLD & Registrable Domain
-            # Evaluates SLD directly so subdomains like 'secure.pay.naevr.com' cannot evade detection
+            # 3-C. Damerau-Levenshtein Typosquatting Analysis on SLD
             for official_reg, official_sld in zip(brand["official_registrables"], brand["official_slds"]):
                 if len(official_sld) < 4:
                     continue
 
                 official_sld_skel = to_confusable_skeleton(official_sld)
-                official_reg_skel = to_confusable_skeleton(official_reg)
-
-                # Compare both raw homoglyph-normalized SLD and confusable skeleton SLD
-                sld_dist = min(
+                dl_dist = min(
                     DamerauLevenshtein.distance(sld_homoglyph, official_sld),
                     DamerauLevenshtein.distance(sld_skeleton, official_sld_skel),
+                )
+                lev_dist = min(
+                    Levenshtein.distance(sld_homoglyph, official_sld),
+                    Levenshtein.distance(sld_skeleton, official_sld_skel),
                 )
                 sld_sim = max(
                     fuzz.ratio(sld_homoglyph, official_sld),
                     fuzz.ratio(sld_skeleton, official_sld_skel),
                 )
-                reg_dist = DamerauLevenshtein.distance(reg_skeleton, official_reg_skel)
-                reg_sim = fuzz.ratio(reg_skeleton, official_reg_skel)
 
-                is_typo = False
-                if len(official_sld) >= 5:
-                    # 1 transposition/edit on >=5-char SLD (e.g. naevr vs naver, amzaon vs amazon),
-                    # or <=2 edits with strong similarity (>= 82%)
-                    if (sld_dist == 1 and sld_sim >= 78) or (sld_dist <= 2 and sld_sim >= 82):
-                        is_typo = True
-                    elif reg_dist <= 2 and reg_sim >= 85:
-                        is_typo = True
-                else:
-                    # Stricter rule for 4-char SLDs (e.g. toss, ebay, bofa) to avoid colliding with common words (boss.com)
-                    if reg_dist == 1 and reg_sim >= 85:
-                        is_typo = True
-                    elif sld_dist == 1 and suffix in _HIGH_ABUSE_TLDS:
-                        is_typo = True
-
-                if is_typo:
+                # Adjacent transposition (e.g. naevr vs naver, amzaon vs amazon): Damerau=1, Levenshtein=2
+                # Virtually never happens by coincidence on >=5-char brand names -> high confidence block
+                is_transposition = len(official_sld) >= 5 and dl_dist == 1 and lev_dist == 2 and sld_sim >= 78
+                if is_transposition:
                     return {
                         "is_phishing": True,
+                        "risk_level": "DANGER",
                         "score": 88,
                         "reason": (
-                            f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)과 문자열이 매우 유사한 "
-                            f"오타 도메인(Typosquatting: <strong>{safe_display}</strong>)입니다.<br/>"
+                            f"공식 도메인(<strong>{html.escape(official_reg)}</strong>)의 철자 순서를 바꾼 "
+                            f"오타 사칭 도메인(Typosquatting: <strong>{safe_display}</strong>)입니다.<br/>"
                             f"<strong>{html.escape(brand_name)}</strong>을(를) 사칭하는 피싱 사이트로 판단됩니다."
                         ),
                         "badge_text": "🚨 유사 도메인 사칭",
                         "redirect_url": redirect_url,
-                    }
+                    }, 0, [], brand
 
-        return None
+                # Single-character edit/substitution (e.g. apply.com vs apple.com, never.com vs naver.com,
+                # stride.com vs stripe.com): could be a legitimate English word!
+                # -> Do NOT immediate-block on normal TLDs; pass +40 soft signal to Step 4 for content corroboration.
+                is_single_edit = (
+                    (len(official_sld) >= 5 and dl_dist == 1 and sld_sim >= 78)
+                    or (len(official_sld) >= 7 and dl_dist == 2 and sld_sim >= 82)
+                )
+                if is_single_edit:
+                    # If combined with high-abuse TLD or phishing subdomain affix (e.g. pay.never.xyz), escalate faster
+                    soft_pts = 40
+                    if suffix in _HIGH_ABUSE_TLDS or has_any_phishing_affix:
+                        soft_pts = 55
+                    if soft_pts > best_soft_score:
+                        best_soft_score = soft_pts
+                        best_soft_signals = [
+                            f"도메인(<strong>{safe_display}</strong>)이 공식 도메인(<strong>{html.escape(official_reg)}</strong>)과 1~2글자 차이로 유사함"
+                        ]
+                        best_soft_brand = brand
+
+        return None, best_soft_score, best_soft_signals, best_soft_brand
 
     def _inspect_form_actions(
         self,
@@ -548,7 +647,6 @@ class PhishingDetector:
             if not action_host:
                 continue
 
-            # Strict whitelist check on parsed host ONLY (never on full URL/query string)
             if self.is_whitelisted(action_host):
                 continue
 
@@ -582,54 +680,51 @@ class PhishingDetector:
         content: str,
         form_actions: List[str],
         input_types: List[str],
+        domain_soft_score: int = 0,
+        domain_soft_signals: Optional[List[str]] = None,
+        domain_soft_brand: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Step 4: Combine multiple weak/strong signals into a 0-100 risk score."""
-        score = 0
-        signals: List[str] = []
-        matched_brand: Optional[Dict[str, Any]] = None
+        """Step 4: Combine domain, content, form exfiltration, and structural signals into a 0-100 3-tier risk score."""
+        score = domain_soft_score
+        signals: List[str] = list(domain_soft_signals or [])
+        matched_brand: Optional[Dict[str, Any]] = domain_soft_brand
 
         subdomain, _, suffix, registrable = extract_domain_parts(decoded_host)
 
-        # 4-A. Brand keyword impersonation in page title or body
+        # 4-A. Brand Impersonation in Title (Site Identity) vs Body (often legitimate payment option)
+        brand_in_title = False
+        brand_in_content = False
         for brand in self.brands:
             in_title = any(kw in title for kw in brand["keywords"])
             in_content = any(kw in content for kw in brand["keywords"])
-            if in_title or in_content:
+            if in_title:
                 matched_brand = brand
-                if in_title:
-                    score += 35
-                    signals.append(f"비공식 도메인 페이지 제목에서 '{html.escape(brand['name'])}' 사칭 키워드 감지")
-                else:
-                    score += 20
-                    signals.append(f"비공식 도메인 본문에서 '{html.escape(brand['name'])}' 관련 키워드 감지")
+                brand_in_title = True
+                score += 35
+                signals.append(f"비공식 도메인 페이지 제목에서 '{html.escape(brand['name'])}' 사칭 키워드 감지")
                 break
+            elif in_content and not brand_in_content:
+                if matched_brand is None:
+                    matched_brand = brand
+                brand_in_content = True
+                # Low weight (+10): legitimate Korean/global shops routinely list NaverPay/KakaoPay/PayPal as checkout options
+                score += 10
+                signals.append(f"페이지 본문에 '{html.escape(brand['name'])}' 관련 키워드 존재")
 
-        # 4-B. Form action exfiltration / external submission analysis
+        # 4-B. Form Action Exfiltration / External Submission Analysis
         form_score, form_signals = self._inspect_form_actions(form_actions, registrable)
         score += form_score
         signals.extend(form_signals)
 
-        # 4-C. Payment / Credential harvesting context
-        has_payment_title = any(k in title for k in _PAYMENT_TITLE_KEYWORDS)
-        if has_payment_title and (matched_brand is not None or form_score > 0):
-            score += 25
-            signals.append("결제·로그인·인증 유도 페이지 패턴 감지")
+        # 4-C. Structural Domain & Transport Heuristics
+        is_raw_ip = bool(ascii_host and is_ip_address(ascii_host))
+        is_high_abuse_tld = suffix in _HIGH_ABUSE_TLDS
 
-        normalized_inputs = [str(i).lower() for i in input_types]
-        has_sensitive_input = any(
-            any(marker in inp for marker in _SENSITIVE_INPUT_MARKERS)
-            for inp in normalized_inputs
-        )
-        if has_sensitive_input and (matched_brand is not None or form_score > 0):
-            score += 15
-            signals.append("비밀번호/카드/연락처 등 민감 입력 필드 존재")
-
-        # 4-D. Structural domain & transport heuristics
-        if ascii_host and is_ip_address(ascii_host):
+        if is_raw_ip:
             score += 35
             signals.append("도메인 대신 IP 주소 직접 접속")
 
-        if suffix in _HIGH_ABUSE_TLDS:
+        if is_high_abuse_tld:
             score += 20
             signals.append(f"피싱 악용 빈도가 높은 TLD(.{html.escape(suffix)}) 사용")
 
@@ -641,20 +736,46 @@ class PhishingDetector:
             score += 15
             signals.append("비정상적으로 복잡한 서브도메인/하이픈 구조")
 
-        if url.lower().startswith("http://") and (has_sensitive_input or has_payment_title):
+        # 4-D. Payment / Credential Harvesting Context
+        # Only add weight when backed by a strong anomaly anchor (NOT mere payment-option text on a normal shop!)
+        has_strong_anchor = (
+            brand_in_title
+            or domain_soft_score > 0
+            or form_score > 0
+            or is_raw_ip
+            or is_idn
+            or is_high_abuse_tld
+        )
+
+        has_payment_title = any(k in title for k in _PAYMENT_TITLE_KEYWORDS)
+        if has_payment_title and has_strong_anchor:
+            score += 20
+            signals.append("결제·로그인·인증 유도 페이지 패턴 감지")
+
+        normalized_inputs = [str(i).lower() for i in input_types]
+        has_sensitive_input = any(
+            any(marker in inp for marker in _SENSITIVE_INPUT_MARKERS)
+            for inp in normalized_inputs
+        )
+        if has_sensitive_input and has_strong_anchor:
+            score += 15
+            signals.append("비밀번호/카드/계좌 등 민감 입력 필드 존재")
+
+        if url.lower().startswith("http://") and (has_sensitive_input or (has_payment_title and has_strong_anchor)):
             score += 25
             signals.append("암호화되지 않은 HTTP 평문 연결에서 결제/인증 요청")
 
         clamped_score = min(score, 100)
+        brand_name = matched_brand["name"] if matched_brand else "공식 결제/금융 서비스"
+        redirect_url = matched_brand["redirect_url"] if matched_brand else "https://pay.naver.com"
+        detail_html = "<br/>• ".join(signals[:3])
 
-        # Threshold: >= 70 triggers phishing block; also preserve brand + payment title / suspicious form combo
-        if clamped_score >= 70 or (matched_brand is not None and (form_score >= 35 or has_payment_title) and clamped_score >= 55):
-            brand_name = matched_brand["name"] if matched_brand else "공식 결제/금융 서비스"
-            redirect_url = matched_brand["redirect_url"] if matched_brand else "https://pay.naver.com"
-            detail_html = "<br/>• ".join(signals[:3])
+        # Tier 1: High-Confidence Phishing (DANGER >= 75) -> Full-screen block modal
+        if clamped_score >= 75:
             return {
                 "is_phishing": True,
-                "score": max(clamped_score, 75),
+                "risk_level": "DANGER",
+                "score": clamped_score,
                 "reason": (
                     f"공식 주소가 아님에도 <strong>{html.escape(brand_name)}</strong> 사칭 또는 비정상 정보 유출 위험 지표가 "
                     f"복합적으로 감지되었습니다.<br/>• {detail_html}"
@@ -663,8 +784,23 @@ class PhishingDetector:
                 "redirect_url": redirect_url,
             }
 
+        # Tier 2: Moderate Suspicion (WARNING 50-74) -> Non-blocking top warning banner
+        if clamped_score >= 50:
+            return {
+                "is_phishing": False,
+                "risk_level": "WARNING",
+                "score": clamped_score,
+                "reason": (
+                    f"의심스러운 신호가 일부 감지되었습니다. 결제나 로그인 전 주소를 다시 확인하세요.<br/>• {detail_html}"
+                ),
+                "badge_text": "🟡 피싱 주의 필요",
+                "redirect_url": redirect_url,
+            }
+
+        # Tier 3: Safe (< 50)
         return {
             "is_phishing": False,
+            "risk_level": "SAFE",
             "score": clamped_score,
             "reason": "특별한 사칭 의심 지표나 피싱 패턴이 감지되지 않았습니다.",
             "badge_text": "🟢 안전",
@@ -686,6 +822,7 @@ class PhishingDetector:
         if ascii_host and self.is_whitelisted(ascii_host):
             return {
                 "is_phishing": False,
+                "risk_level": "SAFE",
                 "score": 0,
                 "reason": "검증된 공식 안전 도메인입니다.",
                 "badge_text": "🟢 안전",
@@ -696,6 +833,7 @@ class PhishingDetector:
         if ascii_host and (self.is_blacklisted(ascii_host) or self.is_blacklisted(decoded_host)):
             return {
                 "is_phishing": True,
+                "risk_level": "DANGER",
                 "score": 100,
                 "reason": f"접속하신 도메인(<strong>{html.escape(ascii_host)}</strong>)은 실시간 블랙리스트 DB에 등록된 악성 피싱 사이트입니다.",
                 "badge_text": "🔴 블랙리스트 차단",
@@ -703,11 +841,13 @@ class PhishingDetector:
             }
 
         # --- Step 3: Normalized Domain, Homograph & Typosquatting Analysis ---
-        typo_result = self._check_typosquatting_and_brand_domain(ascii_host, decoded_host, is_idn)
-        if typo_result is not None:
-            return typo_result
+        immediate_block, soft_score, soft_signals, soft_brand = self._analyze_domain_impersonation(
+            ascii_host, decoded_host, is_idn
+        )
+        if immediate_block is not None:
+            return immediate_block
 
-        # --- Step 4: Weighted Multi-Signal Impersonation & Anomaly Analysis ---
+        # --- Step 4: Weighted Multi-Signal Corroboration & Anomaly Analysis ---
         return self._weighted_risk_analysis(
             url=url,
             ascii_host=ascii_host,
@@ -717,6 +857,9 @@ class PhishingDetector:
             content=content,
             form_actions=form_actions,
             input_types=input_types,
+            domain_soft_score=soft_score,
+            domain_soft_signals=soft_signals,
+            domain_soft_brand=soft_brand,
         )
 
     def _guess_redirect_url(self, hostname: str, title: str, content: str) -> str:
