@@ -1,7 +1,7 @@
 # 🛡️ GetFish 개인정보처리방침 (Privacy Policy)
 
-**적용 버전:** GetFish v1.1.3 (Backend Engine v1.1.3-hybrid)  
-**최종 수정일:** 2026년 12월 11일  
+**적용 버전:** GetFish v1.1.5 (Backend Engine v1.1.5-hybrid)  
+**최종 수정일:** 2026년 12월 12일  
 **시행일:** 2026년 7월 6일
 
 ---
@@ -62,10 +62,11 @@ GetFish는 사용자의 **개인 식별 정보(PII) 및 금융 정보를 일절 
 ---
 
 ## 4. Chrome 확장 프로그램 권한 사용 내역 (Permissions Disclosure)
-GetFish는 Chrome 웹 스토어 최소 권한 원칙을 준수하며, 다음 권한만 명시된 목적으로 사용합니다.
-- `storage`: 누적 피싱 차단 횟수 등 로컬 통계 저장
-- `activeTab` 및 호스트 권한(`<all_urls>`): 사용자가 방문 중인 웹페이지의 피싱 위험도 실시간 검증 및 차단 경고 오버레이 표시
-- `scripting`: Manifest V3 환경에서의 콘텐츠 보호 스크립트 실행 지원
+GetFish는 Chrome 웹 스토어 최소 권한 원칙을 준수하며, 실제로 사용하는 권한만 명시된 목적으로 요청합니다.
+- `storage`: 누적 피싱 차단 횟수 및 사용자 신뢰 예외 도메인(`userWhitelist`) 로컬 저장
+- `activeTab`: 사용자가 팝업을 열었을 때 현재 활성 탭의 URL·도메인 상태 표시 및 의심 사이트 제보 지원
+- 호스트 권한(`https://getfish.onrender.com/*`): 피싱 위험도 실시간 검증 API(`/api/analyze`) 및 제보 API(`/api/report`) 통신
+- 콘텐츠 스크립트(`content_scripts`, `<all_urls>`): 방문 중인 웹페이지의 실시간 피싱 감지 및 경고 오버레이/배너 표시
 
 ---
 
